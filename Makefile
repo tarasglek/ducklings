@@ -6,13 +6,13 @@ DIST_DIR := dist
 
 # Version pinning - npm packages use this version (without 'v' prefix)
 # For dev releases, set VERSION_SUFFIX (e.g., -dev.1, -alpha.0, -beta.1)
-DUCKDB_VERSION := v2.0.0
+DUCKDB_VERSION := v2.0.1
 # Extension commits pinned by DuckDB v2.0.0 itself (.github/config/extensions/*.cmake)
-DUCKDB_HTTPFS_VERSION := 77392a72077a85897db2519fae11e2c0da972b8a
+DUCKDB_HTTPFS_VERSION := f71cfdb4bff85b9e15b1f3b842d9aa395aff0167
 DUCKDB_ICEBERG_VERSION := 4c0c0874c48ec82a3e29910554891d04bcc0e988
 DUCKDB_AVRO_VERSION := 758fb6063cbb6da49b2e1c16c4044cfcafefc52f
 DUCKDB_QUACK_VERSION := f96420ed46aee9c42064bdb99ddfd1230d6c0086
-DUCKDB_DUCKLAKE_VERSION := 417a9117f590e8141742ac0579d02f6a90162e37
+DUCKDB_DUCKLAKE_VERSION := 08089b16dc8a18ce04abb6efd87e25cb4d64803a
 DUCKDB_SPATIAL_VERSION := 4e066c17e2d1f24625baff4c62430d68ceb4e41f
 NANOARROW_VERSION := apache-arrow-nanoarrow-0.9.0
 VCPKG_BASELINE := 84bab45d415d22042bd0b9081aea57f362da3f35

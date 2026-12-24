@@ -490,12 +490,13 @@ ICEBERG_SRC="${PROJECT_ROOT}/deps/duckdb-iceberg"
 AVRO_SRC="${PROJECT_ROOT}/deps/duckdb-avro"
 QUACK_SRC="${PROJECT_ROOT}/deps/duckdb-quack"
 DUCKLAKE_SRC="${PROJECT_ROOT}/deps/ducklake"
+SQLITE_SRC="${PROJECT_ROOT}/deps/duckdb-sqlite"
 SPATIAL_SRC="${PROJECT_ROOT}/deps/duckdb-spatial"
 NANOARROW_SRC="${PROJECT_ROOT}/deps/nanoarrow"
 HTTP_WASM_SRC="${PROJECT_ROOT}/src/http"
 ARROW_IPC_SRC="${PROJECT_ROOT}/src/arrow"
-BUILD_DIR="${PROJECT_ROOT}/build/emscripten"
-DIST_DIR="${PROJECT_ROOT}/dist"
+BUILD_DIR="${DUCKLINGS_BUILD_DIR:-${PROJECT_ROOT}/build/emscripten}"
+DIST_DIR="${DUCKLINGS_DIST_DIR:-${PROJECT_ROOT}/dist}"
 VCPKG_INSTALLED="${PROJECT_ROOT}/vcpkg_installed/wasm32-emscripten"
 VCPKG_BASELINE="84bab45d415d22042bd0b9081aea57f362da3f35"
 
@@ -523,6 +524,33 @@ else
         EXTENSION_CODEGEN_FLAGS+=" -fno-rtti"
     fi
 fi
+
+# JSPI lets the engine suspend wasm, so nothing has to be instrumented (Asyncify doubled the code) and C++ exceptions can
+# be native instead of going through JS invoke_* wrappers. The two must change together: Asyncify cannot instrument native
+# exceptions, and JSPI cannot suspend through a JS frame.
+USE_JSPI=0
+if [ "$TARGET" = "workers" ] && [ "${EXTENSION_FLAVOR}" = "ducklake" ] && [ "${DUCKLINGS_JSPI:-1}" = "1" ]; then
+    USE_JSPI=1
+    [ -n "${DUCKLINGS_BUILD_DIR:-}" ] || BUILD_DIR="${PROJECT_ROOT}/build/emscripten-jspi"
+    CORE_CODEGEN_FLAGS="-fwasm-exceptions"
+    EXTENSION_CODEGEN_FLAGS="-fwasm-exceptions"
+    ASYNCIFY_FLAGS="-sJSPI -sJSPI_IMPORTS=['em_async_head_request','em_async_request']"
+    ASYNCIFY_FLAGS+=" -sJSPI_EXPORTS=['duckdb_query','duckdb_prepare','duckdb_execute_prepared','duckdb_wasm_insert_arrow_ipc']"
+    RUNTIME_METHODS="$(echo "${RUNTIME_METHODS}" | sed "s/,'Asyncify'//")"
+fi
+
+# EMCC_CFLAGS goes last on every emcc command line. DuckDB's CMake appends -O3 after our -Oz, which silently wins otherwise.
+if [ "$TARGET" = "workers" ] && [ "${EXTENSION_FLAVOR}" = "ducklake" ]; then
+    OPT_FLAGS="-Oz"
+    # Optional: compile functions missing from this list for speed, everything on it for size (see pgo/README.md).
+    [ -z "${DUCKLINGS_COLD_LIST:-}" ] || OPT_FLAGS="-O2 -mllvm -forceattrs-csv-path=${DUCKLINGS_COLD_LIST}"
+    [ "$LINK_ONLY" = true ] && OPT_FLAGS="-Oz"
+    # wasm handles unaligned loads natively; the 256-entry table halves the GHASH steps per byte of AES-GCM.
+    OPT_FLAGS+=" -DMBEDTLS_EFFICIENT_UNALIGNED_ACCESS -DMBEDTLS_GCM_LARGE_TABLE"
+    export EMCC_CFLAGS="${OPT_FLAGS} -Wno-unused-command-line-argument ${EMCC_CFLAGS:-}"
+fi
+STRIP_FLAG="--strip-debug"
+if [ "${DUCKLINGS_KEEP_NAMES:-0}" = "1" ]; then STRIP_FLAG="-g"; DUCKLINGS_LINK_FLAGS="${DUCKLINGS_LINK_FLAGS:-} --profiling-funcs"; fi
 export EXTENSION_CODEGEN_FLAGS
 
 # Number of parallel jobs
@@ -759,8 +787,8 @@ check_duckdb_source() {
     fi
     log_info "HTTPFS source found at $HTTPFS_SRC"
 
-    if [ ! -f "${SPATIAL_SRC}/CMakeLists.txt" ]; then
-        log_error "Spatial source is missing; initialize deps/duckdb-spatial (all variants use its vcpkg ports)"
+    if [ "${EXTENSION_FLAVOR}" != "ducklake" ] && [ ! -f "${SPATIAL_SRC}/CMakeLists.txt" ]; then
+        log_error "Spatial source is missing; initialize deps/duckdb-spatial "
         exit 1
     fi
 
@@ -845,13 +873,12 @@ apply_patches() {
     apply_patch_series "$HTTPFS_SRC" "${PATCH_ROOT}/duckdb-httpfs" "duckdb-httpfs"
     # Every variant installs the shared manifest, including GEOS and PROJ.
     # Patch their overlay ports before even the first browser dependency build.
-    apply_patch_series "$SPATIAL_SRC" "${PATCH_ROOT}/duckdb-spatial" "duckdb-spatial"
+    [ "${EXTENSION_FLAVOR}" = "ducklake" ] || apply_patch_series "$SPATIAL_SRC" "${PATCH_ROOT}/duckdb-spatial" "duckdb-spatial"
     if [ "${EXTENSION_FLAVOR}" = "iceberg" ]; then
         apply_patch_series "$AVRO_SRC" "${PATCH_ROOT}/duckdb-avro" "duckdb-avro"
         apply_patch_series "$ICEBERG_SRC" "${PATCH_ROOT}/duckdb-iceberg" "duckdb-iceberg"
     fi
     if [ "${EXTENSION_FLAVOR}" = "ducklake" ]; then
-        apply_patch_series "$QUACK_SRC" "${PATCH_ROOT}/duckdb-quack" "duckdb-quack"
         apply_patch_series "$DUCKLAKE_SRC" "${PATCH_ROOT}/ducklake" "ducklake"
     fi
 
@@ -1560,9 +1587,9 @@ find_duckdb_libraries() {
         LIBS="${LIBS} ${BUILD_DIR}/iceberg/libiceberg_extension.a"
     fi
 
-    # Quack client extension (DuckLake flavor)
-    if [ "${EXTENSION_FLAVOR}" = "ducklake" ] && [ -f "${BUILD_DIR}/quack/libquack_extension.a" ]; then
-        LIBS="${LIBS} ${BUILD_DIR}/quack/libquack_extension.a"
+    # SQLite extension (DuckLake flavor): reads SQLite catalogs directly
+    if [ "${EXTENSION_FLAVOR}" = "ducklake" ] && [ -f "${BUILD_DIR}/sqlite/libsqlite_scanner_extension.a" ]; then
+        LIBS="${LIBS} ${BUILD_DIR}/sqlite/libsqlite_scanner_extension.a"
     fi
 
     # DuckLake extension
@@ -1628,17 +1655,17 @@ bool preloaded_quack = false;'
         EXTENSION_LOADS='duckdb_instance.LoadStaticExtension<duckdb::HttpfsExtension>();'
         EXTENSION_LOAD_COMMENT='// Parquet and other configured static extensions use the generated loader.'
     elif [ "${EXTENSION_FLAVOR}" = "ducklake" ]; then
-        EXTENSION_INCLUDES='#include "quack_extension.hpp"
+        EXTENSION_INCLUDES='#include "sqlite_scanner_extension.hpp"
 #include "ducklake_extension.hpp"'
         PRELOADED_FLAGS='bool preloaded_httpfs = true;
 bool preloaded_avro = false;
 bool preloaded_iceberg = false;
 bool preloaded_ducklake = true;
-bool preloaded_quack = true;'
+bool preloaded_quack = false;'
         EXTENSION_LOADS='duckdb_instance.LoadStaticExtension<duckdb::HttpfsExtension>();
-        duckdb_instance.LoadStaticExtension<duckdb::QuackExtension>();
+        duckdb_instance.LoadStaticExtension<SqliteScannerExtension>();
         duckdb_instance.LoadStaticExtension<duckdb::DucklakeExtension>();'
-        EXTENSION_LOAD_COMMENT='// Loading order: httpfs (sets up HTTPWasmUtil) -> quack -> ducklake'
+        EXTENSION_LOAD_COMMENT='// Loading order: httpfs (sets up HTTPWasmUtil) -> sqlite -> ducklake'
     else
         EXTENSION_INCLUDES='#include "avro_extension.hpp"
 #include "iceberg_extension.hpp"'
@@ -1783,7 +1810,7 @@ int main() { return 0; }
 MAINEOF
 
     # Define exported functions
-    local EXPORTED_FUNCTIONS="[ \
+    local EXPORTED_FUNCTIONS="[ ${DUCKLINGS_EXTRA_EXPORTS:-} \
         '_main', \
         '_malloc', \
         '_free', \
@@ -1917,7 +1944,7 @@ MAINEOF
         -I"${DUCKDB_SRC}/third_party/re2" \
         -I"${ICEBERG_SRC}/src/include" \
         -I"${AVRO_SRC}/src/include" \
-        -I"${QUACK_SRC}/src/include" \
+        -I"${SQLITE_SRC}/src/include" \
         -I"${DUCKLAKE_SRC}/src/include" \
         -I"${SPATIAL_SRC}/src" \
         -I"${SPATIAL_SRC}/src/spatial" \
@@ -1931,13 +1958,13 @@ MAINEOF
         -s MALLOC=emmalloc \
         -s ERROR_ON_UNDEFINED_SYMBOLS=1 \
         -s ALLOW_MEMORY_GROWTH=1 \
-        $([ "${EXTENSION_FLAVOR}" = "spatial" ] && echo "-s MAXIMUM_MEMORY=96MB" || { [ "$TARGET" = "workers" ] && echo "-s MAXIMUM_MEMORY=128MB" || echo "-s MAXIMUM_MEMORY=4GB"; }) \
+        $([ "${EXTENSION_FLAVOR}" = "spatial" ] && echo "-s MAXIMUM_MEMORY=96MB" || { [ "$TARGET" = "workers" ] && echo "-s MAXIMUM_MEMORY=${DUCKLINGS_MAX_MEMORY:-128MB}" || echo "-s MAXIMUM_MEMORY=4GB"; }) \
         -s STACK_SIZE=1048576 \
         -s NO_EXIT_RUNTIME=1 \
         ${CORE_CODEGEN_FLAGS} \
         -s WASM_BIGINT=0 \
         ${ASYNCIFY_FLAGS} \
-        ${DEBUG_WASM_FLAGS} \
+        ${DEBUG_WASM_FLAGS} ${DUCKLINGS_LINK_FLAGS:-} \
         ${WORKERS_MEMORY_FLAGS} \
         ${JS_LIBRARY_FLAGS} \
         -s EXPORTED_FUNCTIONS="${EXPORTED_FUNCTIONS}" \
@@ -1999,12 +2026,12 @@ CFPATCH
             --enable-bulk-memory
             --enable-nontrapping-float-to-int
             --enable-sign-ext
-            --strip-debug
+            ${STRIP_FLAG}
             --strip-dwarf
             --strip-producers
         )
-        if [ "$TARGET" = "browser" ]; then
-            WASM_OPT_FLAGS+=(--enable-exception-handling)
+        if [ "$TARGET" = "browser" ] || [ "${USE_JSPI}" = "1" ]; then
+            WASM_OPT_FLAGS+=(--enable-exception-handling --enable-reference-types --enable-multivalue)
         fi
         wasm-opt "${WASM_OPT_FLAGS[@]}" --converge -o "${OPT_WASM_FILE}" "${WASM_FILE}"
         mv "${OPT_WASM_FILE}" "${WASM_FILE}"
@@ -2086,6 +2113,56 @@ print_summary() {
     fi
 }
 
+build_roaring() {
+    log_info "Building roaring..."
+    local src="${PROJECT_ROOT}/build/roaring"
+    [ -d "$src" ] || git clone -q --depth 1 -b v4.3.5 https://github.com/RoaringBitmap/CRoaring "$src"
+    mkdir -p "${VCPKG_INSTALLED}/include" "${VCPKG_INSTALLED}/lib"
+    cp -R "$src/include/roaring" "${VCPKG_INSTALLED}/include/"
+    cp "$src"/cpp/roaring.hh "$src"/cpp/roaring64map.hh "${VCPKG_INSTALLED}/include/roaring/"
+    local -a objs=(); local f
+    for f in "$src"/src/*.c "$src"/src/*/*.c; do
+        local o="${BUILD_DIR}/roaring/$(basename "$(dirname "$f")")_$(basename "${f%.c}").o"
+        EXTENSION_CODEGEN_FLAGS="" compile_source_if_needed "$(basename "$f")" "$f" "$o" "${o%.o}.d" -Oz -DNDEBUG -I"${VCPKG_INSTALLED}/include"
+        objs+=("$o")
+    done
+    archive_if_needed "${VCPKG_INSTALLED}/lib/libroaring.a" "${objs[@]}"
+}
+
+compile_sqlite_one() {
+    local f="$1" o="${BUILD_DIR}/sqlite/$(echo "${1#${SQLITE_SRC}/}" | tr '/' '_').o"
+    if [ "${f##*.}" = c ]; then
+        EXTENSION_CODEGEN_FLAGS="" compile_source_if_needed "sqlite3.c" "$f" "$o" "${o%.o}.d" -Oz -DNDEBUG \
+            -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_RTREE -DHAVE_USLEEP
+    else
+        compile_source_if_needed "$(basename "$f")" "$f" "$o" "${o%.o}.d" -Oz -std=c++17 -DNDEBUG -DDUCKDB_NO_THREADS=1 -DDUCKDB_SMALLER_BINARY_ALL \
+            -I"${SQLITE_SRC}/src/include" -I"${SQLITE_SRC}/src/sqlite" -I"${SQLITE_SRC}/database-connector/src/include" \
+            -I"${DUCKDB_SRC}/src/include" -I"${BUILD_DIR}/src/include" -I"${DUCKDB_SRC}/third_party/fmt/include" \
+            -I"${DUCKDB_SRC}/third_party/utf8proc/include" -I"${DUCKDB_SRC}/third_party/re2" -I"${DUCKDB_SRC}/third_party/mbedtls/include"
+    fi
+}
+
+build_sqlite() {
+    log_info "Building sqlite_scanner extension..."
+    [ -d "${SQLITE_SRC}/database-connector/src" ] || git -C "${SQLITE_SRC}" submodule update --init --depth 1 database-connector
+    # The extension bundles SQLite 3.38, which cannot open FTS5 tables with contentless_delete (3.43+).
+    if ! grep -q '^#define SQLITE_VERSION  *"3.55.0"' "${SQLITE_SRC}/src/sqlite/sqlite3.h"; then
+        local tmp; tmp="$(mktemp -d)"
+        curl -fsSL https://static.crates.io/crates/libsqlite3-sys/libsqlite3-sys-0.41.0.crate | tar xz -C "$tmp"
+        cp "$tmp"/libsqlite3-sys-0.41.0/sqlite3/sqlite3.[ch] "${SQLITE_SRC}/src/sqlite/"
+        rm -rf "$tmp"
+    fi
+    mkdir -p "${BUILD_DIR}/sqlite"
+    local c="${SQLITE_SRC}/database-connector/src"
+    local -a srcs=("${SQLITE_SRC}"/src/*.cpp "${SQLITE_SRC}"/src/storage/*.cpp "${SQLITE_SRC}/src/sqlite/sqlite3.c"
+        "$c"/attached/attached_catalog.cpp "$c"/attached/attached_table.cpp "$c"/functions/configure_pool.cpp
+        "$c"/query/query_writer.cpp "$c"/table_scan/filter_pushdown.cpp "$c"/table_scan/filter_util.cpp)
+    export BUILD_DIR SQLITE_SRC DUCKDB_SRC GREEN NC
+    export -f log_info depfile_needs_rebuild compile_source_if_needed compile_sqlite_one
+    printf '%s\n' "${srcs[@]}" | xargs -P "${CORES}" -I{} bash -c 'set -euo pipefail; compile_sqlite_one "$1"' _ {}
+    archive_if_needed "${BUILD_DIR}/sqlite/libsqlite_scanner_extension.a" "${BUILD_DIR}"/sqlite/*.o
+}
+
 main() {
     if [ "$LINK_ONLY" = true ]; then
         log_info "Link-only mode: Skipping compilation, just re-linking..."
@@ -2101,7 +2178,8 @@ main() {
         check_duckdb_source
         apply_patches
         setup_build_dir
-        build_vcpkg_deps
+        # DuckLake needs only roaring now; the other flavors use the shared vcpkg manifest.
+        if [ "${EXTENSION_FLAVOR}" = "ducklake" ]; then build_roaring; else build_vcpkg_deps; fi
         configure_duckdb
         build_duckdb
         build_httpfs
@@ -2110,7 +2188,7 @@ main() {
         build_nanoarrow
         build_arrow_ipc_insert
         if [ "${EXTENSION_FLAVOR}" = "ducklake" ]; then
-            build_quack_client
+            build_sqlite
             build_ducklake
         elif [ "${EXTENSION_FLAVOR}" = "iceberg" ]; then
             build_avro

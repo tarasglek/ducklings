@@ -586,6 +586,80 @@ for await (const chunk of stream) {
 // Stream auto-closes after iteration
 ```
 
+## Fork notes: smaller and faster DuckLake build for Workers
+
+This branch changes only the `workers-ducklake` flavor. The other flavors have not been rebuilt here.
+
+- DuckDB 2.0.1, with matching httpfs and DuckLake commits and DuckDB's own DuckLake patches.
+- The SQLite extension replaces Quack, so a DuckLake catalog can be a plain SQLite file. SQLite is updated to 3.55.0, because the bundled 3.38 cannot open FTS5 tables that use `contentless_delete`.
+
+```bash
+bash scripts/build-duckdb.sh workers-ducklake                    # JSPI build
+DUCKLINGS_JSPI=0 bash scripts/build-duckdb.sh workers-ducklake   # Asyncify build
+DUCKLINGS_KEEP_NAMES=1 bash scripts/build-duckdb.sh workers-ducklake   # keep function names for profiling
+
+bash bench/make-lake.sh /tmp/lake                                # synthetic encrypted lake + FTS5 index
+DUCKLINGS_LIB=path/to/@ducklings/workers-ducklake/dist/index.js python3 bench/bench.py --rtt 30 /tmp/lake dist
+```
+
+### Results
+
+Local `workerd` on an i5-12600K. Every file request is delayed by 30 ms to imitate object storage. The lake has 100,000 rows and 48 MB of encrypted Parquet. "Search" is a full-text query plus fetching 10 texts. All rows returned identical answers.
+
+| build | row group | wasm | phase | wall ms | CPU ms | requests | MB read | peak RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| Asyncify | 10,240 | 57.0 MB | first search | 2680 | 4150 | 29 | 43.0 | 729 |
+| | | | repeat search | 1314 | 917 | 15.9 | 23.3 | |
+| | | | SQL | 1263 | 829 | 15.1 | 21.9 | |
+| JSPI | 10,240 | 17.6 MB | first search | 2355 | 1770 | 29 | 43.0 | 439 |
+| | | | repeat search | 1205 | 692 | 15.9 | 23.3 | |
+| | | | SQL | 1146 | 652 | 15.1 | 21.9 | |
+| Asyncify | 2,048 | 57.0 MB | first search | 1652 | 3510 | 18 | 19.2 | 700 |
+| | | | repeat search | 328 | 375 | 2.7 | 1.9 | |
+| | | | SQL | 616 | 627 | 1.4 | 1.4 | |
+| **JSPI** | **2,048** | **17.6 MB** | first search | **1309** | **1160** | 18 | 19.2 | **417** |
+| | | | repeat search | **279** | **226** | 2.7 | 1.9 | |
+| | | | SQL | **475** | **444** | 1.4 | 1.4 | |
+
+The 10,240 rows are single runs and the 2,048 rows are the median of two. The five searches and four SQL queries are repeated three times, so their numbers include cache hits.
+
+### Optimizations that are in
+
+| Change | Effect |
+|---|---|
+| JSPI instead of Asyncify, with native wasm exceptions instead of JS `invoke_*` wrappers | Together with the `-Oz` fix below: 57.0 MB to 17.6 MB, and about 40% less memory. Asyncify had instrumented 34,421 of 62,277 functions. |
+| `-Oz` passed through `EMCC_CFLAGS` | DuckDB's CMake appends `-O3` after our `-Oz`, and the last one wins. On the Asyncify build this alone gave 57.0 MB to 44.0 MB. |
+| AES-GCM with a 256-entry table and unaligned loads | Aimed at the cost of reading encrypted Parquet. Not measured separately. |
+| Requests run one at a time in the Worker (`bench/worker.mjs`) | One connection cannot run overlapping queries. Without this they can fail with `Resource In Use`. |
+
+### Optimizations in the data and settings
+
+| Change | Effect |
+|---|---|
+| `CALL lake.set_option('parquet_row_group_size', 2048)` | The largest speedup for point lookups. DuckDB reads whole row groups, so with 10,240 rows each a first search downloaded 43 MB to show 10 texts. Costs 0.4% more storage. 2,048 is the minimum. With 100,000 rows in one group the query runs out of memory. |
+| `validate_external_file_cache=NO_VALIDATION` | Repeat search 279 ms to 248 ms. Safe only if files never change under the same name. DuckLake data files do not, but a replaced `search.db` does, so give it a new name. |
+| `external_file_cache_remote_max_block_size=8388608` | Only helps large row groups (repeat search 1205 ms to 929 ms at 10,240 rows). No gain at 2,048. Smaller blocks (256 KB) are much slower. |
+
+Settings must be passed as `customConfig` when opening the database, because the library locks the configuration afterwards. `parquet_metadata_cache` is rejected there.
+
+### Tried, not used
+
+| Change | Result |
+|---|---|
+| Hot functions at `-O2`, the rest at `-Oz` (`pgo/`) | About 21 MB, and no measurable speedup over `-Oz` with JSPI. |
+| Standard PGO (`-fprofile-use`) | 68 MB with Asyncify. LLVM inlines before the profile's size attributes apply. |
+| LLVM hot/cold splitting | Moved only 15-18% of the bytes in the functions it split, and the total grew slightly. Cause not yet known. |
+| 40 MB memory limit instead of 70 MB | Index pages get evicted and downloaded again. |
+
+### Ideas, not done
+
+1. **Parallel range requests.** Reads go out one after another: `async_threads` is 0 in wasm, so DuckDB's read-ahead is off (`ScanReadAhead::Create` returns null) and `CachingFileHandle::Read` fetches its blocks in turn. An `em_async_request` variant that takes several ranges and waits with `Promise.all` would turn N round trips into about one.
+2. **Keep file blocks in the Workers Cache API**, so a new isolate does not start from object storage.
+3. **Use the R2 binding instead of HTTP** for reads.
+4. **Skip the `HEAD` request** by taking file sizes from the DuckLake catalog.
+5. **AES through WebCrypto.** Parquet decryption runs in wasm without AES instructions.
+6. **Drop unused code.** The Brotli and CSV code barely ran in our profile.
+
 ## Build Optimizations
 
 The WASM binary is optimized for size using:

@@ -31,3 +31,6 @@
 	path = deps/duckdb-spatial
 	url = https://github.com/duckdb/duckdb-spatial.git
 	branch = v2.0-cyanoptera
+[submodule "deps/duckdb-sqlite"]
+	path = deps/duckdb-sqlite
+	url = https://github.com/duckdb/duckdb-sqlite.git
