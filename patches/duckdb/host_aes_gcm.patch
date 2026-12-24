@@ -1,0 +1,94 @@
+diff --git a/extension/parquet/parquet_crypto.cpp b/extension/parquet/parquet_crypto.cpp
+index aebc50fc..4bc9a60f 100644
+--- a/extension/parquet/parquet_crypto.cpp
++++ b/extension/parquet/parquet_crypto.cpp
+@@ -270,6 +270,15 @@ private:
+ };
+ 
+ //! Decryption wrapper for a transport protocol
++#ifdef __EMSCRIPTEN__
++// Implemented in http_async.js with node:crypto, which uses the CPU's AES instructions. Wasm has none.
++extern "C" int em_aes_gcm_available();
++//! Decrypts data in place, returns 0 when the tag does not match
++extern "C" int em_aes_gcm_decrypt(const void *key, uint32_t key_len, const void *nonce, uint32_t nonce_len,
++                                  const void *aad, uint32_t aad_len, void *data, uint32_t len, const void *tag,
++                                  uint32_t tag_len);
++#endif
++
+ class DecryptionTransport : public TTransport {
+ public:
+ 	DecryptionTransport(TProtocol &prot_p, const string &key, const EncryptionUtil &encryption_util_p,
+@@ -291,6 +300,22 @@ public:
+ 			                              len, remaining);
+ 		}
+ 
++#ifdef __EMSCRIPTEN__
++		if (use_host) {
++			// a module is always read whole (checked above), so its tag can be verified right here
++			data_t tag[ParquetCrypto::TAG_BYTES];
++			transport_remaining -= trans.read(buf, len);
++			transport_remaining -= trans.read(tag, ParquetCrypto::TAG_BYTES);
++			if (!em_aes_gcm_decrypt(host_key.data(), NumericCast<uint32_t>(host_key.size()), nonce.data(),
++			                        NumericCast<uint32_t>(nonce.total_size()), host_aad.data(),
++			                        NumericCast<uint32_t>(host_aad.size()), buf, len, tag, ParquetCrypto::TAG_BYTES)) {
++				throw InvalidInputException("Computed AES tag differs from read AES tag, are you using the right key?");
++			}
++			host_verified = true;
++			return result;
++		}
++#endif
++
+ 		while (len != 0) {
+ 			if (read_buffer_offset == read_buffer_size) {
+ 				ReadBlock(buf, len);
+@@ -311,9 +336,15 @@ public:
+ 			                        read_buffer_offset, read_buffer_size);
+ 		}
+ 
+-		data_t computed_tag[ParquetCrypto::TAG_BYTES];
+-		transport_remaining -= trans.read(computed_tag, ParquetCrypto::TAG_BYTES);
+-		aes->Finalize(read_buffer, 0, computed_tag, ParquetCrypto::TAG_BYTES);
++		if (use_host) {
++			if (!host_verified) {
++				throw InternalException("DecryptionTransport::Finalize was called before the module was read");
++			}
++		} else {
++			data_t computed_tag[ParquetCrypto::TAG_BYTES];
++			transport_remaining -= trans.read(computed_tag, ParquetCrypto::TAG_BYTES);
++			aes->Finalize(read_buffer, 0, computed_tag, ParquetCrypto::TAG_BYTES);
++		}
+ 
+ 		if (transport_remaining != 0) {
+ 			throw InvalidInputException("Encoded ciphertext length differs from actual ciphertext length");
+@@ -342,6 +373,18 @@ private:
+ 		transport_remaining = total_bytes;
+ 		// Read nonce and initialize AES
+ 		transport_remaining -= trans.read(nonce.data(), nonce.total_size());
++#ifdef __EMSCRIPTEN__
++		if (em_aes_gcm_available()) {
++			use_host = true;
++			host_key = key;
++			if (!crypto_meta_data.IsEmpty()) {
++				host_aad = string(const_char_ptr_cast(crypto_meta_data.additional_authenticated_data->data()),
++				                  crypto_meta_data.additional_authenticated_data->size());
++				crypto_meta_data.additional_authenticated_data->Rewind();
++			}
++			return;
++		}
++#endif
+ 		// check whether context is initialized
+ 		if (!crypto_meta_data.IsEmpty()) {
+ 			aes->InitializeDecryption(nonce, reinterpret_cast<const_data_ptr_t>(key.data()),
+@@ -385,6 +428,12 @@ private:
+ 	uint32_t transport_remaining;
+ 	//! Nonce read by Initialize()
+ 	EncryptionNonce nonce;
++
++	//! Set when the host decrypts, "aes" is not initialized then
++	bool use_host = false;
++	bool host_verified = false;
++	string host_key;
++	string host_aad;
+ };
+ 
+ class SimpleReadTransport : public TTransport {

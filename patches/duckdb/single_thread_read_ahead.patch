@@ -1,0 +1,232 @@
+diff --git a/extension/parquet/parquet_reader.cpp b/extension/parquet/parquet_reader.cpp
+index 7321b377..cc81d4cc 100644
+--- a/extension/parquet/parquet_reader.cpp
++++ b/extension/parquet/parquet_reader.cpp
+@@ -2464,6 +2464,7 @@ CollectIOTasks(ThriftFileTransport &trans, const shared_ptr<CachingFileHandle> &
+ 	for (idx_t i = from; i < to; i++) {
+ 		auto &read_head = read_heads[i];
+ 		if (!read_head->data_isset) {
++			file_handle->Hint(read_head->size, read_head->location);
+ 			// fetch the read head's bytes on the async pool
+ 			io_tasks.push_back(make_uniq<CallbackAsyncTask>(
+ 			    [read_head, file_handle] { read_head->Fetch(*file_handle); }, read_head->size));
+diff --git a/src/include/duckdb/parallel/scan_read_ahead.hpp b/src/include/duckdb/parallel/scan_read_ahead.hpp
+index b74ddce4..2216e0a0 100644
+--- a/src/include/duckdb/parallel/scan_read_ahead.hpp
++++ b/src/include/duckdb/parallel/scan_read_ahead.hpp
+@@ -239,7 +239,12 @@ private:
+ 
+ private:
+ 	//! Minimum budget charge per job, beyond its scheduled I/O a job carries scan-state overhead (decode buffers)
++#ifdef DUCKDB_NO_THREADS
++	// memory limits are small here, 16 MiB per job would never allow a second one
++	static constexpr idx_t MINIMUM_JOB_IO_CHARGE = 256ULL * 1024;
++#else
+ 	static constexpr idx_t MINIMUM_JOB_IO_CHARGE = 16ULL * 1024 * 1024;
++#endif
+ 	//! How long a thread yields for another thread to push a job before it waits for it
+ 	static constexpr idx_t PRODUCER_YIELD_MICROS = 1000;
+ 
+@@ -250,7 +255,7 @@ private:
+ 	//! Async memory governor
+ 	unique_ptr<ManagedAsyncMemoryGovernor> memory_governor;
+ 	//! Maximum files opening or open ahead of decoding
+-	const idx_t open_window;
++	idx_t open_window;
+ 	//! Maximum files held open by all scans, a share of the file descriptor limit
+ 	const idx_t open_file_budget;
+ 	//! Backlog budget granted by the reservation, refreshed whenever a job is pushed
+diff --git a/src/include/duckdb/storage/external_file_cache/caching_file_system.hpp b/src/include/duckdb/storage/external_file_cache/caching_file_system.hpp
+index 65f95d25..6ffd6469 100644
+--- a/src/include/duckdb/storage/external_file_cache/caching_file_system.hpp
++++ b/src/include/duckdb/storage/external_file_cache/caching_file_system.hpp
+@@ -66,6 +66,8 @@ public:
+ 	//! Read [nr_bytes] bytes at the requested [location].
+ 	//! Returns a buffer handle group that keeps the data pinned in memory.
+ 	DUCKDB_API FileBufferHandleGroup Read(idx_t nr_bytes, idx_t location);
++	//! Announce a later Read of the same range, so that a single-threaded host can start fetching it in parallel
++	DUCKDB_API void Hint(idx_t nr_bytes, idx_t location);
+ 	//! Read [nr_bytes] bytes and sets [nr_bytes] to the actually read bytes.
+ 	DUCKDB_API FileBufferHandleGroup Read(idx_t &nr_bytes);
+ 	//! Read and record time
+@@ -98,6 +100,10 @@ private:
+ 	void ReadUncached(data_ptr_t buffer, idx_t nr_bytes, idx_t location);
+ 	//! Reconcile cached blocks with validation metadata observed while reading them.
+ 	void ReconcileCacheAfterRead(CachedFile &cached_file);
++	//! The cache blocks that cover a range, location must be inside the file
++	vector<shared_ptr<CacheBlock>> AcquireRange(CachedFile &cached_file, idx_t nr_bytes, idx_t location);
++	//! Announce the blocks that are not in memory
++	void HintBlocks(const vector<shared_ptr<CacheBlock>> &blocks);
+ 	//! Record a timed read of a local file into the throughput estimate
+ 	void RecordReadThroughput(double total_seconds, idx_t bytes);
+ 
+diff --git a/src/parallel/scan_read_ahead.cpp b/src/parallel/scan_read_ahead.cpp
+index 6c7784d8..5b41fdaa 100644
+--- a/src/parallel/scan_read_ahead.cpp
++++ b/src/parallel/scan_read_ahead.cpp
+@@ -8,6 +8,7 @@
+ #include "duckdb/main/client_context.hpp"
+ #include "duckdb/main/settings.hpp"
+ #include "duckdb/parallel/task_scheduler.hpp"
++#include "duckdb/storage/buffer_manager.hpp"
+ 
+ namespace duckdb {
+ 
+@@ -158,6 +159,17 @@ ScanReadAhead::ScanReadAhead(ClientContext &context, idx_t read_ahead_depth_p,
+       open_file_budget(GetOpenFileBudget(context)) {
+ 	D_ASSERT(read_ahead_depth_p > 0);
+ 	backlog_budget = memory_governor ? memory_governor->BackpressureBudget() : NumericLimits<idx_t>::Maximum();
++#ifdef DUCKDB_NO_THREADS
++	// nothing opens files or wakes parked scans in the background
++	open_window = 0;
++	if (Settings::Get<ReadAheadDepthSetting>(context) < 0) {
++		// the cap of ManagedAsyncMemoryGovernor for one thread: every queued job needs its own scan state, which keeps
++		// its page buffers when it is recycled
++		backlog_budget = MinValue(ManagedAsyncMemoryConfig::MAX_PENDING_BYTES_PER_THREAD,
++		                          BufferManager::GetBufferManager(context).GetMaxMemory() /
++		                              ManagedAsyncMemoryConfig::MAX_PENDING_MEMORY_LIMIT_DIVISOR);
++	}
++#endif
+ 	executor = make_shared_ptr<TaskExecutor>(context, TaskSchedulerType::ASYNC);
+ }
+ 
+@@ -170,6 +182,16 @@ void ScanReadAhead::CancelAndDrain() {
+ }
+ 
+ unique_ptr<ScanReadAhead> ScanReadAhead::Create(ClientContext &context) {
++#ifdef DUCKDB_NO_THREADS
++	// The reads run inline when their job is claimed. Queueing jobs ahead still pays off, because every queued read is
++	// announced to the host, which fetches it in the background (see CachingFileHandle::Hint).
++	const auto depth = Settings::Get<ReadAheadDepthSetting>(context);
++	if (depth == 0) {
++		return nullptr;
++	}
++	// automatic mode: Cloudflare Workers wait for at most six responses at once, more jobs would only hold memory
++	return make_uniq<ScanReadAhead>(context, depth < 0 ? 6 : NumericCast<idx_t>(depth), nullptr);
++#endif
+ 	if (TaskScheduler::GetScheduler(context).NumberOfAsyncThreads() == 0) {
+ 		// read-ahead schedules its I/O on the async pool, without async threads there is nothing to gain
+ 		return nullptr;
+diff --git a/src/storage/external_file_cache/caching_file_system.cpp b/src/storage/external_file_cache/caching_file_system.cpp
+index 0987f138..160eb128 100644
+--- a/src/storage/external_file_cache/caching_file_system.cpp
++++ b/src/storage/external_file_cache/caching_file_system.cpp
+@@ -15,6 +15,11 @@
+ #include "duckdb/storage/external_file_cache/external_file_cache.hpp"
+ #include "duckdb/storage/external_file_cache/external_file_cache_util.hpp"
+ 
++#ifdef __EMSCRIPTEN__
++// implemented in http_async.js: starts reading [start, end) without waiting for it
++extern "C" void em_http_hint(const char *url, double start, double end);
++#endif
++
+ namespace duckdb {
+ 
+ // Forward declaration.
+@@ -361,27 +366,11 @@ bool CachingFileHandle::ReadsAreCached() {
+ 	return external_file_cache.IsEnabled() && external_file_cache.ShouldCacheFile(path.path) && CanUseCache();
+ }
+ 
+-FileBufferHandleGroup CachingFileHandle::Read(const idx_t nr_bytes, const idx_t location) {
+-	if (nr_bytes == 0) {
+-		return FileBufferHandleGroup();
+-	}
+-
+-	if (!ReadsAreCached()) {
+-		auto buf = AllocateUncachedReadBuffer(external_file_cache.GetBufferManager(), nr_bytes);
+-		ReadUncached(buf.GetDataMutable(), nr_bytes, location);
+-		vector<FileBufferHandleGroup::MemoryHandle> mem_handles;
+-		mem_handles.push_back({std::move(buf), 0, nr_bytes});
+-		return FileBufferHandleGroup(std::move(mem_handles));
+-	}
+-
+-	auto current_cached_file = EnsureCachedFileCurrent();
+-	const idx_t file_size = GetFileSize();
+-	if (location >= file_size) {
+-		return FileBufferHandleGroup();
+-	}
+-	const idx_t max_block_size = external_file_cache.GetCacheMaxBlockSize(current_cached_file->path);
++vector<shared_ptr<CacheBlock>> CachingFileHandle::AcquireRange(CachedFile &cached_file, const idx_t nr_bytes,
++                                                              const idx_t location) {
++	const idx_t max_block_size = external_file_cache.GetCacheMaxBlockSize(cached_file.path);
+ 	const idx_t min_block_size =
+-	    MinValue(external_file_cache.GetCacheMinBlockSize(current_cached_file->path), max_block_size);
++	    MinValue(external_file_cache.GetCacheMinBlockSize(cached_file.path), max_block_size);
+ 	auto request_sizing = flags.GetRequestSizing();
+ 	switch (Settings::Get<ExternalFileCacheRequestSizingSetting>(db)) {
+ 	case ExternalFileCacheRequestSizing::GRID:
+@@ -393,6 +382,7 @@ FileBufferHandleGroup CachingFileHandle::Read(const idx_t nr_bytes, const idx_t
+ 	case ExternalFileCacheRequestSizing::AUTO:
+ 		break;
+ 	}
++	const idx_t file_size = GetFileSize();
+ 	idx_t fetch_location = location;
+ 	idx_t fetch_end = location + nr_bytes;
+ 	if (file_size <= max_block_size) {
+@@ -407,8 +397,64 @@ FileBufferHandleGroup CachingFileHandle::Read(const idx_t nr_bytes, const idx_t
+ 		fetch_end = AlignValue(fetch_end, min_block_size);
+ 	}
+ 	fetch_end = MinValue(fetch_end, file_size);
+-	auto blocks = external_file_cache.AcquireBlocks(*current_cached_file, fetch_location, fetch_end - fetch_location,
+-	                                                max_block_size);
++	return external_file_cache.AcquireBlocks(cached_file, fetch_location, fetch_end - fetch_location, max_block_size);
++}
++
++void CachingFileHandle::HintBlocks(const vector<shared_ptr<CacheBlock>> &blocks) {
++#ifdef __EMSCRIPTEN__
++	if (!StringUtil::StartsWith(path.path, "http://") && !StringUtil::StartsWith(path.path, "https://")) {
++		return;
++	}
++	const idx_t file_size = GetFileSize();
++	for (auto &block : blocks) {
++		{
++			annotated_lock_guard<annotated_mutex> guard(block->mtx);
++			const bool in_memory = block->state == CacheBlockState::LOADED && block->block_handle &&
++			                       block->block_handle->GetMemory().GetState() == BlockState::BLOCK_LOADED;
++			if (in_memory || block->location >= file_size) {
++				continue;
++			}
++		}
++		const idx_t end = MinValue(block->location + block->size, file_size);
++		em_http_hint(path.path.c_str(), static_cast<double>(block->location), static_cast<double>(end));
++	}
++#endif
++}
++
++void CachingFileHandle::Hint(const idx_t nr_bytes, const idx_t location) {
++#ifdef __EMSCRIPTEN__
++	if (nr_bytes == 0 || !ReadsAreCached()) {
++		return;
++	}
++	auto current_cached_file = EnsureCachedFileCurrent();
++	if (location < GetFileSize()) {
++		HintBlocks(AcquireRange(*current_cached_file, nr_bytes, location));
++	}
++#endif
++}
++
++FileBufferHandleGroup CachingFileHandle::Read(const idx_t nr_bytes, const idx_t location) {
++	if (nr_bytes == 0) {
++		return FileBufferHandleGroup();
++	}
++
++	if (!ReadsAreCached()) {
++		auto buf = AllocateUncachedReadBuffer(external_file_cache.GetBufferManager(), nr_bytes);
++		ReadUncached(buf.GetDataMutable(), nr_bytes, location);
++		vector<FileBufferHandleGroup::MemoryHandle> mem_handles;
++		mem_handles.push_back({std::move(buf), 0, nr_bytes});
++		return FileBufferHandleGroup(std::move(mem_handles));
++	}
++
++	auto current_cached_file = EnsureCachedFileCurrent();
++	const idx_t file_size = GetFileSize();
++	if (location >= file_size) {
++		return FileBufferHandleGroup();
++	}
++	auto blocks = AcquireRange(*current_cached_file, nr_bytes, location);
++	if (blocks.size() > 1) {
++		HintBlocks(blocks);
++	}
+ 	const idx_t num_blocks = blocks.size();
+ 
+ 	// Schedule block fetch tasks for all blocks.

@@ -127,7 +127,6 @@ mergeInto(LibraryManager.library, {
             fetchOptions.body = bodyData;
         }
 
-        console.log(">>", method, url.substring(url.lastIndexOf('/') + 1));
         return Asyncify.handleAsync(function() {
             return Promise.resolve().then(function() {
                 return (Module["httpFetch"] || fetch)(url, fetchOptions);
@@ -209,6 +208,41 @@ mergeInto(LibraryManager.library, {
                 return resultPtr;
             });
         });
+    },
+
+    // AES-GCM through node:crypto, the only synchronous crypto of the host (Workers need nodejs_compat for it)
+    $nodeCrypto: function() {
+        if (nodeCrypto.module === undefined) {
+            nodeCrypto.module = null;
+            try {
+                var c = globalThis["process"]["getBuiltinModule"]("node:crypto");
+                if (typeof c["createDecipheriv"] == "function") nodeCrypto.module = c;
+            } catch (e) {}
+        }
+        return nodeCrypto.module;
+    },
+    em_aes_gcm_available__deps: ["$nodeCrypto"],
+    em_aes_gcm_available: function() { return nodeCrypto() ? 1 : 0; },
+    em_aes_gcm_decrypt__deps: ["$nodeCrypto"],
+    em_aes_gcm_decrypt: function(key, key_len, nonce, nonce_len, aad, aad_len, data, len, tag, tag_len) {
+        var copy = function(p, n) { return HEAPU8.slice(p >>> 0, (p >>> 0) + n); };
+        data >>>= 0;
+        try {
+            var d = nodeCrypto()["createDecipheriv"]("aes-" + key_len * 8 + "-gcm", copy(key, key_len), copy(nonce, nonce_len), { "authTagLength": tag_len });
+            if (aad_len) d["setAAD"](copy(aad, aad_len));
+            d["setAuthTag"](copy(tag, tag_len));
+            var out = d["update"](HEAPU8.subarray(data, data + len));
+            d["final"]();
+            if (out.length != len) return 0;
+            HEAPU8.set(out, data);
+            return 1;
+        } catch (e) { return 0; }
+    },
+
+    // Start reading [start, end) of url without waiting; httpFetch hands the result to the request that asks for it later
+    em_http_hint: function(url_ptr, start, end) {
+        var f = Module["httpFetch"];
+        if (f && f["hint"]) f["hint"](UTF8ToString(url_ptr), start, end);
     },
 
     // Check if we're in a browser environment (has XMLHttpRequest)
