@@ -18,7 +18,7 @@ jq '.statically_loaded_extensions -= ["httpfs"] | .on_init = "SET threads=1;"' \
 one() {
 	log=$O/log/${1//\//_}
 	rc=0
-	timeout 90 "$U" --test-dir "$D" --test-config "$O/config.json" "$1" >"$log" 2>&1 || rc=$?
+	timeout "${TIMEOUT:-90}" "$U" --test-dir "$D" --test-config "$O/config.json" "$1" >"$log" 2>&1 || rc=$?
 	if [ $rc = 124 ]; then echo "timeout $1"
 	elif [ $rc != 0 ]; then echo "fail $1"
 	elif grep -q "^All tests passed" "$log"; then echo "pass $1"
