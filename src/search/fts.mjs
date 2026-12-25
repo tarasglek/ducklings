@@ -66,10 +66,28 @@ async function narrow(query, posting, words, table) {
 // Rows of docs(doc, len, ...) that contain every phrase, with bm25. All of its rows must be searchable, so that
 // the number of rows (n) and their mean length can be read once and given here.
 export async function score(query, { posting, docs, n, mean }, phrases) {
+  // Temporary tables of the search before this one
+  for (const { t } of await query("SELECT table_name AS t FROM duckdb_tables() WHERE temporary AND starts_with(table_name, '_')")) await query(`DROP TABLE temp."${t}"`);
   const found = [];
   for (const [i, words] of phrases.entries()) found.push(new Set(words).size > 2 ? await narrow(query, posting, words, `_phrase${i}`) : occurrences(posting, words));
-  const idf = (i) => `(SELECT CASE WHEN ${n} - count(*) <= count(*) THEN 1e-6 ELSE ln((${n} - count(*) + 0.5) / (count(*) + 0.5)) END FROM p${i})`;
-  const bm25 = (_, i) => `${idf(i)} * (p${i}.tf * 2.2 / (p${i}.tf + 1.2 * (0.25 + 0.75 * d.len / ${mean})))`;
-  return `WITH ${found.map((sql, i) => `p${i} AS MATERIALIZED (${sql})`)}
-    SELECT d.*, ${phrases.map(bm25).join(" + ")} AS bm25 FROM ${phrases.map((_, i) => `p${i}`).join(" JOIN ").replace(/JOIN (p\d+)/g, "JOIN $1 USING (doc)")} JOIN ${docs} d USING (doc)`;
+  const idf = (count) => `CASE WHEN ${n} - ${count} <= ${count} THEN 1e-6 ELSE ln((${n} - ${count} + 0.5) / (${count} + 0.5)) END`;
+  const bm25 = (idf, tf) => `(${idf}) * (${tf} * 2.2 / (${tf} + 1.2 * (0.25 + 0.75 * d.len / ${mean})))`;
+  if (phrases.length < 4 && phrases.filter((w) => w.length > 1).length < 2) return `WITH ${found.map((sql, i) => `p${i} AS MATERIALIZED (${sql})`)}
+    SELECT d.*, ${found.map((_, i) => bm25(`SELECT ${idf("count(*)")} FROM p${i}`, `p${i}.tf`)).join(" + ")} AS bm25 FROM p0 ${found.slice(1).map((_, i) => `JOIN p${i + 1} USING (doc)`).join(" ")} JOIN ${docs} d USING (doc)`;
+  // Many words or phrases: one after the other, the rarest first, because of the memory
+  const single = phrases.filter((w) => w.length === 1).map(([w]) => quote(w));
+  const counts = new Map(single.length ? (await query(`SELECT term, count(*) AS n FROM ${posting} WHERE term IN (${single}) GROUP BY term`)).map((r) => [r.term, Number(r.n)]) : []);
+  const parts = [];
+  for (const [i, words] of phrases.entries()) {
+    if (words.length === 1) { parts.push({ i, sql: found[i], count: counts.get(words[0]) ?? 0 }); continue; }
+    await query(`CREATE TEMP TABLE _part${i} AS ${found[i]}`);
+    parts.push({ i, sql: `FROM _part${i}`, count: Number((await query(`SELECT count(*) AS n FROM _part${i}`))[0].n) });
+  }
+  parts.sort((a, b) => a.count - b.count || a.i - b.i);
+  let from = `(SELECT doc, tf AS tf${parts[0].i} FROM (${parts[0].sql}))`;
+  for (const [k, { i, sql }] of parts.slice(1).entries()) {
+    await query(`CREATE OR REPLACE TEMP TABLE _all${k % 2} AS SELECT f.*, p.tf AS tf${i} FROM ${from} f JOIN (${sql}) p USING (doc)`);
+    from = `_all${k % 2}`;
+  }
+  return `SELECT d.*, ${parts.map(({ i, count }) => bm25(idf(count), `f.tf${i}`)).join(" + ")} AS bm25 FROM ${from} f JOIN ${docs} d USING (doc)`;
 }

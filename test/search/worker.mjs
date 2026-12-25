@@ -1,10 +1,10 @@
-// Search over a pilake lake whose catalog is in the object's SQLite. One lake per Worker.
+// Search over a lake (search.mjs is src/search/pi.mjs or mail.mjs) whose catalog is in the object's SQLite. One lake per Worker.
 import { DurableObject } from "cloudflare:workers";
 import { init, DuckDB, getModule } from "./lib.js";
 import wasm from "./dl.wasm";
 import { DurableSqlite } from "./durable_sqlite.mjs";
 import { createIO } from "./r2-fetch.mjs";
-import { search } from "./pi.mjs";
+import { search } from "./search.mjs";
 
 export class Lake extends DurableObject {
   #ready;
@@ -22,8 +22,11 @@ export class Lake extends DurableObject {
     this.io = createIO({ prefix: "https://lake.r2.cloudflarestorage.com/", immutable: true, maxHints: 4, maxBytes: 6 << 20, maxMerge: 2 << 20, wholeBelow: 4 << 20, maxWhole: 6 << 20 });
     await init({ wasmModule: wasm, httpFetch: this.io.fetch });
     getModule().durable = new DurableSqlite(this.ctx.storage);
+    // A failed start leaks memory, and the next object in this isolate gets the same wasm memory
+    if (!this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'ducklake_metadata'").toArray().length) throw Error("no catalog; import one");
     const customConfig = { memory_limit: this.env.MEMORY ?? "45MB" };
-    this.connection = new DuckDB({ customConfig, lockConfiguration: false }).connect();
+    this.db = new DuckDB({ customConfig, lockConfiguration: false });
+    this.connection = this.db.connect();
     this.io.begin(this.#bucket(), this.ctx);
     await this.connection.execute(this.env.ATTACH);
     for (const s of (this.env.SETTINGS ?? "").split(";").filter(Boolean)) await this.connection.execute(s);
@@ -50,7 +53,7 @@ export class Lake extends DurableObject {
     } catch (e) {
       status = 500;
       out = { error: String(e.stack ?? e) };
-      if (!stat.start && cold) this.#ready = undefined;
+      if (stat.start === undefined && cold) { this.#ready = undefined; try { this.connection?.close(); this.db?.close(); } catch {} this.connection = this.db = undefined; }
     }
     const { n, bytes } = this.io?.stat ?? {};
     let wasmMB; try { wasmMB = getModule().HEAPU8.byteLength / 1048576; } catch {}
