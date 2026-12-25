@@ -15,6 +15,7 @@ const lake :Workerd.Worker = (
     (name = "lib.js", esModule = embed "lib.js"),
     (name = "wasm/duckdb-workers.js", esModule = embed "wasm/duckdb-workers.js"),
     (name = "durable_sqlite.mjs", esModule = embed "durable_sqlite.mjs"),
+    (name = "r2-fetch.mjs", esModule = embed "r2-fetch.mjs"),
     (name = "dl.wasm", wasm = embed "dl.wasm"),
   ],
   compatibilityDate = "2026-01-01",

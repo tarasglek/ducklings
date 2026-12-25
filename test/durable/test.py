@@ -84,7 +84,8 @@ DATA = f"http://127.0.0.1:{FILES}/lake/"
 tmp = tempfile.mkdtemp()
 os.mkdir(tmp + "/objects")
 shutil.copytree(bundle + "/wasm", tmp + "/wasm")
-for f in (bundle + "/lib.js", bundle + "/dl.wasm", repo + "/src/sqlite/durable_sqlite.mjs", here + "/worker.mjs", here + "/config.capnp"):
+for f in (bundle + "/lib.js", bundle + "/dl.wasm", repo + "/src/sqlite/durable_sqlite.mjs",
+          repo + "/src/http/r2-fetch.mjs", here + "/worker.mjs", here + "/config.capnp"):
     shutil.copy(f, tmp)
 run_native(LAKE)
 with sqlite3.connect(tmp + "/catalog.db") as c:  # the files are read over HTTP from here on

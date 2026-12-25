@@ -1,4 +1,4 @@
-// r2-fetch.mjs: serve DuckDB's HTTP reads from an R2 binding (or plain fetch) and run hinted ranges in parallel.
+// r2-fetch.mjs: serve DuckDB's HTTP requests from an R2 binding (or plain fetch) and run hinted ranges in parallel.
 //
 //   const io = createIO({prefix: 'https://lake/'});
 //   await init({wasmModule, httpFetch: io.fetch});
@@ -64,8 +64,11 @@ export function createIO({ prefix = 'https://lake/', maxHints = 6, maxBytes = 24
       const r = await fetch(url, init ?? { headers: { Range: `bytes=${range[0]}-${range[1] - 1}` } }), b = await r.arrayBuffer();
       stat.bytes += b.byteLength; return { status: r.status, ok: r.ok, headers: r.headers, arrayBuffer: async () => b };
     }
-    if (method !== 'GET' && method !== 'HEAD') return reply(405);
-    const key = decodeURIComponent(url.slice(prefix.length));
+    const [path, query] = url.slice(prefix.length).split('?'), key = decodeURIComponent(path);
+    if (method !== 'GET' && method !== 'HEAD') {
+      forget();
+      try { return await r2Write(bucket, method, key, new URLSearchParams(query), init.body); } finally { forget(); }
+    }
     const o = method === 'HEAD' ? await bucket.head(key) : await bucket.get(key, range && { range: { offset: range[0], length: range[1] - range[0] } });
     if (!o) return reply(404);
     const h = { 'accept-ranges': 'bytes', etag: o.httpEtag, 'last-modified': o.uploaded.toUTCString() };
@@ -76,7 +79,8 @@ export function createIO({ prefix = 'https://lake/', maxHints = 6, maxBytes = 24
   }
   function head(url, init) {
     if (heads.has(url)) return heads.get(url);
-    const p = read(url, 'HEAD', undefined, init ?? { method: 'HEAD' }).then(r => {
+    const g = gen, p = read(url, 'HEAD', undefined, init ?? { method: 'HEAD' }).then(r => {
+      if (g !== gen) return r;
       if (r.ok) sizes.set(url, +r.headers.get('content-length'));
       if (immutable && (r.ok || r.status === 404)) heads.set(url, r);
       return r;
@@ -160,6 +164,41 @@ export function createIO({ prefix = 'https://lake/', maxHints = 6, maxBytes = 24
     hint(url, 0, block);
     for (const u of [url, ...others]) if (!heads.has(u)) warmHeads.set(u, head(u).catch(() => head(u)));
   }
+  // After a write nothing read before it may be used. Reads that are still running belong to the old generation.
+  function forget() { reset(); heads.clear(); sizes.clear(); whole.clear(); wholeBytes = 0; }
   function reset() { gen++; for (const e of table.values()) if (e.started) stat.wasted++; table = new Map(); queue = []; running = held = 0; last.clear(); if (!immutable) { whole.clear(); wholeBytes = 0; } warmHeads.clear(); }
   return { fetch: httpFetch, hint, warm, begin(b, c) { reset(); bucket = b; ctx = c; }, end: reset, stat };
+}
+
+// Do the writes that DuckDB's S3 client asks for on the binding, so that a Worker needs no R2 keys.
+// Undoes EscapeText() of DuckDB's S3 client
+const text = s => s.replace(/&(amp|lt|gt|#13);/g, (_, n) => ({ amp: '&', lt: '<', gt: '>', '#13': '\r' })[n]);
+const all = (xml, tag) => [...xml.matchAll(new RegExp(`<${tag}>([^<]*)</${tag}>`, 'g'))].map(m => text(m[1]));
+const ok = (xml, headers) => new Response(xml, { headers });
+
+// key is the object, query the URLSearchParams of the request
+async function r2Write(bucket, method, key, query, body) {
+  const id = query.get('uploadId'), upload = id && bucket.resumeMultipartUpload(key, id);
+  if (method === 'PUT') {
+    const { httpEtag, etag } = upload ? await upload.uploadPart(+query.get('partNumber'), body) : await bucket.put(key, body);
+    return ok('', { etag: httpEtag ?? etag });
+  }
+  if (method === 'DELETE') {
+    await (upload ? upload.abort() : bucket.delete(key));
+    return new Response(null, { status: 204 });
+  }
+  if (method === 'POST' && query.has('uploads')) {
+    const { uploadId } = await bucket.createMultipartUpload(key);
+    return ok(`<InitiateMultipartUploadResult><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`);
+  }
+  if (method === 'POST' && upload) {
+    const xml = new TextDecoder().decode(body), etags = all(xml, 'ETag'), numbers = all(xml, 'PartNumber');
+    const { httpEtag } = await upload.complete(etags.map((etag, i) => ({ etag, partNumber: +numbers[i] })));
+    return ok(`<CompleteMultipartUploadResult><ETag>${httpEtag}</ETag></CompleteMultipartUploadResult>`);
+  }
+  if (method === 'POST' && query.has('delete')) {
+    await bucket.delete(all(new TextDecoder().decode(body), 'Key'));
+    return ok('<DeleteResult></DeleteResult>');
+  }
+  return new Response(null, { status: 405 });
 }
