@@ -1989,6 +1989,7 @@ MAINEOF
         -s MALLOC=emmalloc \
         -s ERROR_ON_UNDEFINED_SYMBOLS=1 \
         -s ALLOW_MEMORY_GROWTH=1 \
+        -s MEMORY_GROWTH_GEOMETRIC_STEP=0.02 \
         $([ "${EXTENSION_FLAVOR}" = "spatial" ] && echo "-s MAXIMUM_MEMORY=96MB" || { [ "$TARGET" = "workers" ] && echo "-s MAXIMUM_MEMORY=${DUCKLINGS_MAX_MEMORY:-128MB}" || echo "-s MAXIMUM_MEMORY=4GB"; }) \
         -s STACK_SIZE=1048576 \
         -s NO_EXIT_RUNTIME=1 \
