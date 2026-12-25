@@ -880,6 +880,7 @@ apply_patches() {
     fi
     if [ "${EXTENSION_FLAVOR}" = "ducklake" ]; then
         apply_patch_series "$DUCKLAKE_SRC" "${PATCH_ROOT}/ducklake" "ducklake"
+        apply_patch_series "$SQLITE_SRC" "${PATCH_ROOT}/duckdb-sqlite" "duckdb-sqlite"
     fi
 
     log_info "Submodule patches ready!"

@@ -1,0 +1,26 @@
+diff --git a/src/sqlite_duckdb_vfs_cache.cpp b/src/sqlite_duckdb_vfs_cache.cpp
+index 86829f9..9dc988e 100644
+--- a/src/sqlite_duckdb_vfs_cache.cpp
++++ b/src/sqlite_duckdb_vfs_cache.cpp
+@@ -499,6 +499,11 @@ sqlite3_int64 DuckDBCachedFile::GetFileSize() {
+ // SQLiteDuckDBCacheVFS Implementation
+ //===--------------------------------------------------------------------===//
+ 
++#if defined(__EMSCRIPTEN__)
++// Implemented in durable_sqlite.js
++extern "C" int durable_bound(const char *path);
++#endif
++
+ bool SQLiteDuckDBCacheVFS::CanHandlePath(const string &path) {
+ 	// FileSystem::IsRemoteFile matches every remote filesystem DuckDB or its extensions register
+ 	// (http/https/s3/gcs/azure/hf/...). Plain local files on a native build stay on native SQLite for
+@@ -508,7 +513,8 @@ bool SQLiteDuckDBCacheVFS::CanHandlePath(const string &path) {
+ 	}
+ #if defined(__EMSCRIPTEN__)
+ 	// On WASM there is no native file access, so route local paths through DuckDB's FileSystem too.
+-	return true;
++	// The catalog of a Durable Object is a real SQLite database: open it like a native one, which can write.
++	return !durable_bound(path.c_str());
+ #else
+ 	return false;
+ #endif

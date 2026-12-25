@@ -1,8 +1,12 @@
 // Connects durable_sqlite.c to the DurableSqlite in Module.durable.
 // Attach its catalog as 'ducklake:sqlite:durable'.
 mergeInto(LibraryManager.library, {
+    durable_bound: function(path) {
+        return Module["durable"] && UTF8ToString(path) === "durable" ? 1 : 0;
+    },
+    durable_open__deps: ["durable_bound"],
     durable_open: function(path) {
-        return Module["durable"] && UTF8ToString(path) === "durable" ? Module["durable"]["connect"]() : 0;
+        return _durable_bound(path) ? Module["durable"]["connect"]() : 0;
     },
     durable_exec: function(conn, op, sql, len) {
         return Module["durable"]["exec"](conn, op, UTF8ToString(sql, len));
