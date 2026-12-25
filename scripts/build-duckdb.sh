@@ -1921,6 +1921,10 @@ MAINEOF
     local JS_LIBRARY_FLAGS="--js-library ${HTTP_WASM_SRC}/http_async.js"
     log_info "  Including HTTP library: ${HTTP_WASM_SRC}/http_async.js"
 
+    if [ "${EXTENSION_FLAVOR}" = "ducklake" ]; then
+        JS_LIBRARY_FLAGS+=" --js-library ${PROJECT_ROOT}/src/sqlite/durable_sqlite.js"
+    fi
+
     # Link with em++: Emscripten 6 links libc++ and libc++abi only for em++, not emcc.
     em++ -Oz \
         -flto \
@@ -2133,9 +2137,10 @@ compile_sqlite_one() {
     local f="$1" o="${BUILD_DIR}/sqlite/$(echo "${1#${SQLITE_SRC}/}" | tr '/' '_').o"
     if [ "${f##*.}" = c ]; then
         EXTENSION_CODEGEN_FLAGS="" compile_source_if_needed "sqlite3.c" "$f" "$o" "${o%.o}.d" -Oz -DNDEBUG \
-            -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_RTREE -DHAVE_USLEEP
+            -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_RTREE -DHAVE_USLEEP \
+            -I"${SQLITE_SRC}/src/sqlite" ${DURABLE_REAL}
     else
-        compile_source_if_needed "$(basename "$f")" "$f" "$o" "${o%.o}.d" -Oz -std=c++17 -DNDEBUG -DDUCKDB_NO_THREADS=1 -DDUCKDB_SMALLER_BINARY_ALL \
+        compile_source_if_needed "$(basename "$f")" "$f" "$o" "${o%.o}.d" -Oz -std=c++17 -DNDEBUG -DDUCKDB_NO_THREADS=1 -DDUCKDB_SMALLER_BINARY_ALL ${DURABLE_WRAP} \
             -I"${SQLITE_SRC}/src/include" -I"${SQLITE_SRC}/src/sqlite" -I"${SQLITE_SRC}/database-connector/src/include" \
             -I"${DUCKDB_SRC}/src/include" -I"${BUILD_DIR}/src/include" -I"${DUCKDB_SRC}/third_party/fmt/include" \
             -I"${DUCKDB_SRC}/third_party/utf8proc/include" -I"${DUCKDB_SRC}/third_party/re2" -I"${DUCKDB_SRC}/third_party/mbedtls/include"
@@ -2156,8 +2161,14 @@ build_sqlite() {
     local c="${SQLITE_SRC}/database-connector/src"
     local -a srcs=("${SQLITE_SRC}"/src/*.cpp "${SQLITE_SRC}"/src/storage/*.cpp "${SQLITE_SRC}/src/sqlite/sqlite3.c"
         "$c"/attached/attached_catalog.cpp "$c"/attached/attached_table.cpp "$c"/functions/configure_pool.cpp
-        "$c"/query/query_writer.cpp "$c"/table_scan/filter_pushdown.cpp "$c"/table_scan/filter_util.cpp)
-    export BUILD_DIR SQLITE_SRC DUCKDB_SRC GREEN NC
+        "$c"/query/query_writer.cpp "$c"/table_scan/filter_pushdown.cpp "$c"/table_scan/filter_util.cpp
+        "${PROJECT_ROOT}/src/sqlite/durable_sqlite.c")
+    # The extension calls the __wrap_ functions of durable_sqlite.c. The linker's --wrap would redirect the calls that
+    # SQLite makes to itself, too.
+    local names; names="$(emcc -E -I"${SQLITE_SRC}/src/sqlite" "${PROJECT_ROOT}/src/sqlite/durable_sqlite.c" | grep -o '__wrap_sqlite3_[a-z0-9_]*' | sort -u)"
+    DURABLE_WRAP="$(sed 's/__wrap_\(.*\)/-D\1=&/' <<< "$names" | tr '\n' ' ')"
+    DURABLE_REAL="$(sed 's/__wrap_\(.*\)/-D__real_\1=\1/' <<< "$names" | tr '\n' ' ')"
+    export BUILD_DIR SQLITE_SRC DUCKDB_SRC GREEN NC DURABLE_WRAP DURABLE_REAL
     export -f log_info depfile_needs_rebuild compile_source_if_needed compile_sqlite_one
     printf '%s\n' "${srcs[@]}" | xargs -P "${CORES}" -I{} bash -c 'set -euo pipefail; compile_sqlite_one "$1"' _ {}
     archive_if_needed "${BUILD_DIR}/sqlite/libsqlite_scanner_extension.a" "${BUILD_DIR}"/sqlite/*.o
