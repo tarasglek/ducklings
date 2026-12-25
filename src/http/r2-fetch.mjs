@@ -16,9 +16,11 @@
 // responses, so every range is stored as its own 200. Cached bytes are what R2 holds; encrypted files stay encrypted.
 // sizeOf: url => size, if known. Files up to wholeBelow bytes are then read once, whole, instead of in many ranges.
 // Hinted ranges at most mergeGap bytes apart are read with one request: Workers on the Free plan get 50 per invocation.
+// With immutable: true the size of a file is also learned from the first read, and the last ends of files that were read
+// (Parquet footers) are kept, up to maxTails bytes.
 // Cloudflare ties I/O to the request that started it, so begin() and end() drop everything open.
-export function createIO({ prefix = 'https://lake/', maxHints = 6, maxBytes = 24 << 20, delay = 0, hints = true, immutable = false, cache, cacheable = url => url.endsWith('.parquet'), cacheDelay = 0, maxPutBytes = 16 << 20, sizeOf = () => undefined, wholeBelow = 1 << 20, mergeGap = 128 << 10, maxMerge = 4 << 20 } = {}) {
-  const whole = new Map(); let wholeBytes = 0;
+export function createIO({ prefix = 'https://lake/', maxHints = 6, maxBytes = 24 << 20, delay = 0, hints = true, immutable = false, cache, cacheable = url => url.endsWith('.parquet'), cacheDelay = 0, maxPutBytes = 16 << 20, sizeOf = () => undefined, wholeBelow = 1 << 20, mergeGap = 128 << 10, maxMerge = 4 << 20, maxWhole = 12 << 20, maxTails = 4 << 20 } = {}) {
+  const whole = new Map(), tails = new Map(); let wholeBytes = 0, tailBytes = 0;
   const heads = new Map(), sizes = new Map(), last = new Map(), block = 2 << 20;
   let ctx, puts = [], putting = 0, putBytes = 0, bucket, table = new Map(), queue = [], running = 0, held = 0, gen = 0;
   const stat = { n: 0, bytes: 0, hinted: 0, used: 0, wasted: 0, cached: 0, put: 0, log: [] };
@@ -73,6 +75,7 @@ export function createIO({ prefix = 'https://lake/', maxHints = 6, maxBytes = 24
     if (!o) return reply(404);
     const h = { 'accept-ranges': 'bytes', etag: o.httpEtag, 'last-modified': o.uploaded.toUTCString() };
     if (method === 'HEAD') return reply(200, { ...h, 'content-length': String(o.size) });
+    if (immutable && range) { if (sizes.size > 10000) sizes.clear(); sizes.set(url, o.size); }
     const b = await o.arrayBuffer(); stat.bytes += b.byteLength; h['content-length'] = String(b.byteLength);
     if (!range) return reply(200, h, b);
     return reply(206, { ...h, 'content-range': `bytes ${range[0]}-${range[0] + b.byteLength - 1}/${o.size}` }, b);
@@ -115,14 +118,24 @@ export function createIO({ prefix = 'https://lake/', maxHints = 6, maxBytes = 24
   function readWhole(url, size) {
     let w = whole.get(url);
     if (!w || (w.gen !== gen && !w.data)) {
-      if (wholeBytes + size > 12 << 20) { whole.clear(); wholeBytes = 0; }
+      if (wholeBytes + size > maxWhole) { whole.clear(); wholeBytes = 0; }
       w = { gen }; whole.set(url, w); wholeBytes += size;
       w.promise = read(url, 'GET', [0, size]).then(async r => { if (r.status !== 206) throw Error('status ' + r.status); return (w.data = await r.arrayBuffer()); });
       w.promise.catch(() => { if (whole.get(url) === w) { whole.delete(url); wholeBytes -= size; } });
     }
     return w.data ?? w.promise;
   }
-  const small = url => { const s = sizeOf(url); return s && s <= wholeBelow ? s : 0; };
+  const small = url => { const s = sizeOf(url) ?? (immutable ? sizes.get(url) : undefined); return s && s <= wholeBelow ? s : 0; };
+  // Footers: read again by every query that opens the file
+  function tail(url, [a, b]) {
+    const t = tails.get(url);
+    return t && a >= t.start && b <= t.size && (tails.delete(url), tails.set(url, t), part(t.data, a - t.start, a, b, t.size));
+  }
+  function keepTail(url, [a, b], data) {
+    if (!immutable || b !== sizes.get(url) || b - a > maxTails / 2 || (tails.get(url)?.start ?? b) <= a) return;
+    tailBytes += b - a - (tails.get(url)?.data.byteLength ?? 0); tails.delete(url); tails.set(url, { start: a, size: b, data });
+    for (const [u, t] of tails) { if (tailBytes <= maxTails) break; tails.delete(u); tailBytes -= t.data.byteLength; }
+  }
   function pump() {
     while (queue.length && running < maxHints) {
       if (queue[0].started || queue[0].dropped) { queue.shift(); continue; }
@@ -146,15 +159,18 @@ export function createIO({ prefix = 'https://lake/', maxHints = 6, maxBytes = 24
     if (method === 'GET' && range) {
       const size = hints && small(url);
       if (size) { try { return part(await readWhole(url, size), range[0], range[0], range[1], size); } catch {} return read(url, method, range, init); }
+      const end = tail(url, range); if (end) return end;
       sequential(url, range);
       const k = id(url, ...range), e = table.get(k);
       if (e) {
         if (!e.started) start(e);   // still queued: read it right now instead of waiting for a slot
         table.delete(k);
-        { const g = gen, r = await e.promise; if (g === gen) { held -= e.size; pump(); } if (r?.status === 206) { stat.used++; return r; } }
+        { const g = gen, r = await e.promise; if (g === gen) { held -= e.size; pump(); } if (r?.status === 206) { stat.used++; keepTail(url, range, await r.arrayBuffer()); return r; } }
       }
     }
-    return read(url, method, range || undefined, init);
+    const r = await read(url, method, range || undefined, init);
+    if (range && r.status === 206) keepTail(url, range, await r.arrayBuffer());
+    return r;
   }
   httpFetch.hint = hint;
   // One entry per file being opened; a failed early HEAD falls back to a normal one
@@ -165,7 +181,7 @@ export function createIO({ prefix = 'https://lake/', maxHints = 6, maxBytes = 24
     for (const u of [url, ...others]) if (!heads.has(u)) warmHeads.set(u, head(u).catch(() => head(u)));
   }
   // After a write nothing read before it may be used. Reads that are still running belong to the old generation.
-  function forget() { reset(); heads.clear(); sizes.clear(); whole.clear(); wholeBytes = 0; }
+  function forget() { reset(); tails.clear(); tailBytes = 0; heads.clear(); sizes.clear(); whole.clear(); wholeBytes = 0; }
   function reset() { gen++; for (const e of table.values()) if (e.started) stat.wasted++; table = new Map(); queue = []; running = held = 0; last.clear(); if (!immutable) { whole.clear(); wholeBytes = 0; } warmHeads.clear(); }
   return { fetch: httpFetch, hint, warm, begin(b, c) { reset(); bucket = b; ctx = c; }, end: reset, stat };
 }
