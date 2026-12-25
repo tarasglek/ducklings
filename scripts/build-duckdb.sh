@@ -1693,9 +1693,32 @@ bool preloaded_quack = false;'
 #include "http/httpfs.hpp"
 #include "httpfs_extension.hpp"
 #include "http_wasm.hpp"
+#include "mbedtls_wrapper.hpp"
+#include <unistd.h>
 ${EXTENSION_INCLUDES}
 
 namespace duckdb {
+
+using duckdb_mbedtls::MbedTlsWrapper;
+
+// Encrypted files need secure random numbers for their keys and nonces. DuckDB's mbedtls has none and refuses, so take
+// them from crypto.getRandomValues(), which is behind getentropy().
+class WasmAESState : public MbedTlsWrapper::AESStateMBEDTLS {
+public:
+    using AESStateMBEDTLS::AESStateMBEDTLS;
+    void GenerateRandomData(data_ptr_t data, idx_t len) override {
+        for (idx_t n; len > 0; data += n, len -= n) {
+            n = MinValue<idx_t>(len, 256); // the most that getentropy() gives
+            if (getentropy(data, n) != 0) throw IOException("No secure random numbers available");
+        }
+    }
+};
+class WasmEncryptionUtil : public MbedTlsWrapper::AESStateMBEDTLSFactory {
+public:
+    shared_ptr<EncryptionState> CreateEncryptionState(unique_ptr<EncryptionStateMetadata> metadata) const override {
+        return make_shared_ptr<WasmAESState>(std::move(metadata));
+    }
+};
 
 // Mark extensions as preloaded so DuckDB doesn't try to load them dynamically
 // All must be true before duckdb_open — DuckDB's startup may query ExtensionIsLoaded
@@ -1751,6 +1774,9 @@ void duckdb_wasm_httpfs_init(duckdb_database db) {
         if (config.GetHTTPUtil().GetName() != "WasmHTTPUtils") {
             config.SetHTTPUtil(duckdb::make_shared_ptr<duckdb::HTTPWasmUtil>());
         }
+
+        // httpfs keeps an encryption_util that is already set
+        config.encryption_util = duckdb::make_shared_ptr<duckdb::WasmEncryptionUtil>();
 
         // Load extensions using LoadStaticExtension — this registers with the
         // extension manager (BeginLoad/FinalizeLoad) so ExtensionIsLoaded() works
