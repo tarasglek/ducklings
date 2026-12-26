@@ -1,0 +1,208 @@
+diff --git a/src/include/metadata_manager/sqlite_metadata_manager.hpp b/src/include/metadata_manager/sqlite_metadata_manager.hpp
+index c6b7d22..42432b3 100644
+--- a/src/include/metadata_manager/sqlite_metadata_manager.hpp
++++ b/src/include/metadata_manager/sqlite_metadata_manager.hpp
+@@ -40,6 +40,10 @@ public:
+ 	string GenerateFileColumnStatsCTEBody(const CTERequirement &req, TableIndex table_id,
+ 	                                      const string &metadata_table_prefix) override;
+ 	string GetRewriteSnapshotsQuery(idx_t first_snapshot, idx_t last_snapshot) const override;
++	string GetLatestSnapshotQuery() const override;
++	string AssembleFileListQuery(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
++	                             const FilterSQLResult &filter_result, const string &select_list,
++	                             const string &order_by_clause, const string &metadata_table_prefix) override;
+ };
+ 
+ } // namespace duckdb
+diff --git a/src/include/storage/ducklake_metadata_manager.hpp b/src/include/storage/ducklake_metadata_manager.hpp
+index bfe376a..8801e86 100644
+--- a/src/include/storage/ducklake_metadata_manager.hpp
++++ b/src/include/storage/ducklake_metadata_manager.hpp
+@@ -649,6 +649,10 @@ protected:
+ 	                                     const vector<idx_t> &runtime_filter_stats_columns,
+ 	                                     FileListType file_list_type = FileListType::SCAN,
+ 	                                     const string &metadata_table_prefix = "{METADATA_CATALOG}");
++	//! Puts the file list query together, with a stats join for each column that the filter needs
++	virtual string AssembleFileListQuery(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
++	                                     const FilterSQLResult &filter_result, const string &select_list,
++	                                     const string &order_by_clause, const string &metadata_table_prefix);
+ 
+ 	//! Wrap field selections with list aggregation of struct objects (DBMS-specific)
+ 	//! For DuckDB: LIST({'key1': val1, 'key2': val2, ...})
+diff --git a/src/metadata_manager/sqlite_metadata_manager.cpp b/src/metadata_manager/sqlite_metadata_manager.cpp
+index 468970f..2dcf0d5 100644
+--- a/src/metadata_manager/sqlite_metadata_manager.cpp
++++ b/src/metadata_manager/sqlite_metadata_manager.cpp
+@@ -2,6 +2,7 @@
+ #include "common/ducklake_util.hpp"
+ #include "duckdb/main/database.hpp"
+ #include "storage/ducklake_catalog.hpp"
++#include "storage/ducklake_table_entry.hpp"
+ #include "storage/ducklake_transaction.hpp"
+ 
+ #include <algorithm>
+@@ -135,4 +136,57 @@ string SQLiteMetadataManager::GetRewriteSnapshotsQuery(idx_t first_snapshot, idx
+ 	                          SQLString(native_query));
+ }
+ 
++//! Reads the latest snapshot through sqlite_query, since sqlite_scan reads every snapshot to find it
++string SQLiteMetadataManager::GetLatestSnapshotQuery() const {
++	auto native_query = LatestSnapshotQuery();
++	SubstituteCatalogPlaceholders(native_query, "main");
++	return StringUtil::Format("FROM sqlite_query({METADATA_CATALOG_NAME_LITERAL}, %s)", SQLString(native_query));
++}
++
++//! Joins the files with their stats in one sqlite_query. DuckDB applies the filter, which SQLite could not cast for.
++string SQLiteMetadataManager::AssembleFileListQuery(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
++                                                    const FilterSQLResult &filter_result, const string &select_list,
++                                                    const string &order_by_clause,
++                                                    const string &metadata_table_prefix) {
++	bool native = metadata_table_prefix == "{METADATA_CATALOG}";
++	// the partition clauses read more than the stats
++	native = native && (!table.GetPartitionData() || filter_result.where_conditions.empty());
++	string stats_columns;
++	vector<string> casts;
++	for (auto &entry : filter_result.required_ctes) {
++		auto stats_name = StringUtil::Format("col_%d_stats_", entry.first);
++		stats_columns += ", " + stats_name + "data_file_id";
++		for (auto &stat : entry.second.referenced_stats) {
++			auto type = StatsColumnType(stat);
++			native = native && !type.empty();
++			auto column = stats_name + stat;
++			stats_columns += ", " + column;
++			if (type != "VARCHAR") {
++				casts.push_back(StringUtil::Format("%s::%s AS %s", column, type, column));
++			}
++		}
++	}
++	if (!native) {
++		return DuckLakeMetadataManager::AssembleFileListQuery(table, snapshot, filter_result, select_list,
++		                                                      order_by_clause, metadata_table_prefix);
++	}
++	FilterSQLResult unfiltered = filter_result;
++	unfiltered.where_conditions.clear();
++	auto native_query = DuckLakeMetadataManager::AssembleFileListQuery(table, snapshot, unfiltered,
++	                                                                   select_list + stats_columns, "", "main");
++	SubstituteSnapshotPlaceholders(snapshot, native_query);
++	auto query = StringUtil::Format("FROM sqlite_query({METADATA_CATALOG_NAME_LITERAL}, %s)", SQLString(native_query));
++	if (filter_result.where_conditions.empty() && order_by_clause.empty()) {
++		return query;
++	}
++	if (!casts.empty()) {
++		// sqlite_query returns every value as VARCHAR
++		query = StringUtil::Format("FROM (SELECT * REPLACE (%s) %s)", StringUtil::Join(casts, ", "), query);
++	}
++	if (!filter_result.where_conditions.empty()) {
++		query += "\nWHERE " + filter_result.where_conditions;
++	}
++	return query + order_by_clause;
++}
++
+ } // namespace duckdb
+diff --git a/src/storage/ducklake_metadata_manager.cpp b/src/storage/ducklake_metadata_manager.cpp
+index 874ae90..2ce3204 100644
+--- a/src/storage/ducklake_metadata_manager.cpp
++++ b/src/storage/ducklake_metadata_manager.cpp
+@@ -1645,9 +1645,9 @@ static string StatsCteName(idx_t field_index) {
+ 	return StringUtil::Format("col_%d_stats", field_index);
+ }
+ 
+-//! Reference a stats column through the join that brought it in
++//! The name of a stats column, unique over all stats joins so it needs no qualifier
+ static string StatsColumn(const string &stats_alias, const string &stat) {
+-	return stats_alias + "." + stat;
++	return stats_alias + "_" + stat;
+ }
+ 
+ //! Whether a NaN can satisfy the filter, checked without evaluating it on one particular NaN
+@@ -1933,15 +1933,16 @@ string DuckLakeMetadataManager::GenerateColumnFilterCondition(const ColumnFilter
+ 	}
+ 
+ 	string condition;
++	auto file_id = StatsColumn(cte_name, "data_file_id");
+ 	// Files that have no stats entry for this column (i.e., written before the column was added) join to
+ 	// NULL and must NOT be pruned, we cannot determine filter satisfaction without stats.
+ 	if (needs_value_count_guard) {
+ 		auto value_count = StatsColumn(cte_name, "value_count");
+-		condition = StringUtil::Format("(%s.data_file_id IS NULL OR ((%s IS NULL OR %s > 0) AND (%s(%s)%s)))",
+-		                               cte_name.c_str(), value_count.c_str(), value_count.c_str(), null_checks.c_str(),
++		condition = StringUtil::Format("(%s IS NULL OR ((%s IS NULL OR %s > 0) AND (%s(%s)%s)))",
++		                               file_id.c_str(), value_count.c_str(), value_count.c_str(), null_checks.c_str(),
+ 		                               filter_condition.c_str(), nan_check.c_str());
+ 	} else {
+-		condition = StringUtil::Format("(%s.data_file_id IS NULL OR (%s(%s)%s))", cte_name.c_str(), null_checks.c_str(),
++		condition = StringUtil::Format("(%s IS NULL OR (%s(%s)%s))", file_id.c_str(), null_checks.c_str(),
+ 		                               filter_condition.c_str(), nan_check.c_str());
+ 	}
+ 
+@@ -2031,8 +2032,8 @@ string DuckLakeMetadataManager::GenerateStatsJoinList(const map<idx_t, CTERequir
+ 	string result;
+ 	for (const auto &entry : requirements) {
+ 		auto cte_name = StatsCteName(entry.first);
+-		result += StringUtil::Format("\nLEFT JOIN %s ON %s.data_file_id = data.data_file_id", cte_name.c_str(),
+-		                             cte_name.c_str());
++		result += StringUtil::Format("\nLEFT JOIN %s ON %s = data.data_file_id", cte_name,
++		                             StatsColumn(cte_name, "data_file_id"));
+ 	}
+ 	return result;
+ }
+@@ -2049,7 +2050,12 @@ string DuckLakeMetadataManager::GenerateCTESectionFromRequirements(const map<idx
+ 	vector<string> ctes;
+ 	for (const auto &entry : requirements) {
+ 		const auto &req = entry.second;
+-		ctes.push_back(StatsCteName(req.column_field_index) + cte_keyword +
++		auto cte_name = StatsCteName(req.column_field_index);
++		auto column_list = StatsColumn(cte_name, "data_file_id");
++		for (const auto &stat : req.referenced_stats) {
++			column_list += ", " + StatsColumn(cte_name, stat);
++		}
++		ctes.push_back(cte_name + "(" + column_list + ")" + cte_keyword +
+ 		               GenerateFileColumnStatsCTEBody(req, table_id, metadata_table_prefix) + ")");
+ 	}
+ 	return "WITH " + StringUtil::Join(ctes, ",\n") + "\n";
+@@ -2257,7 +2263,7 @@ string DuckLakeMetadataManager::BuildBucketPartitionPruningClause(DuckLakeTableE
+ 	return StringUtil::Format("(data.partition_id IS DISTINCT FROM %d OR (%s))", partition_data->partition_id, result);
+ }
+ 
+-string DuckLakeMetadataManager::GenerateFileListQuery(DuckLakeTableEntry &table, DuckLakeSnapshot,
++string DuckLakeMetadataManager::GenerateFileListQuery(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot,
+                                                       const FilterPushdownInfo *filter_info,
+                                                       const vector<DuckLakeFileListDynamicFilter> &dynamic_filters,
+                                                       const vector<idx_t> &runtime_filter_stats_columns,
+@@ -2288,17 +2294,13 @@ string DuckLakeMetadataManager::GenerateFileListQuery(DuckLakeTableEntry &table,
+ 		entry->second.referenced_stats.insert("max_value");
+ 		entry->second.referenced_stats.insert("contains_nan");
+ 	}
+-	string query = GenerateCTESectionFromRequirements(filter_result.required_ctes, table_id, metadata_table_prefix);
+-	// one join per column serves both the filter conditions and the runtime stats below
+-	string stats_join_list = GenerateStatsJoinList(filter_result.required_ctes);
+-
+ 	string stats_select_list;
+ 	string order_by_clause;
+ 	for (auto &column_field_index : runtime_filter_stats_columns) {
+ 		auto cte_name = StatsCteName(column_field_index);
+ 		stats_select_list += StringUtil::Format(
+-		    ", %s AS %s_min_value, %s AS %s_max_value, %s AS %s_contains_nan", StatsColumn(cte_name, "min_value"),
+-		    cte_name, StatsColumn(cte_name, "max_value"), cte_name, StatsColumn(cte_name, "contains_nan"), cte_name);
++		    ", %s AS %s_runtime_min_value, %s AS %s_runtime_max_value, %s AS %s_runtime_contains_nan",
++		    StatsColumn(cte_name, "min_value"), cte_name, StatsColumn(cte_name, "max_value"), cte_name, StatsColumn(cte_name, "contains_nan"), cte_name);
+ 	}
+ 
+ 	for (const auto &dynamic_filter : dynamic_filters) {
+@@ -2340,6 +2342,17 @@ string DuckLakeMetadataManager::GenerateFileListQuery(DuckLakeTableEntry &table,
+ 		              GetDeleteFileSelectList("del") + stats_select_list;
+ 	}
+ 
++	return AssembleFileListQuery(table, snapshot, filter_result, select_list, order_by_clause, metadata_table_prefix);
++}
++
++string DuckLakeMetadataManager::AssembleFileListQuery(DuckLakeTableEntry &table, DuckLakeSnapshot,
++                                                      const FilterSQLResult &filter_result, const string &select_list,
++                                                      const string &order_by_clause,
++                                                      const string &metadata_table_prefix) {
++	auto table_id = table.GetTableId();
++	string query = GenerateCTESectionFromRequirements(filter_result.required_ctes, table_id, metadata_table_prefix);
++	// one join per column serves both the filter conditions and the runtime stats
++	string stats_join_list = GenerateStatsJoinList(filter_result.required_ctes);
+ 	// Add base query
+ 	query += StringUtil::Format(R"(
+ SELECT %s
