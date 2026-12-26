@@ -1,0 +1,13 @@
+--- a/lake-terms/src/lib.rs
++++ b/lake-terms/src/lib.rs
+@@ -200,8 +200,8 @@
+         }
+         tx.execute_batch(&format!("
+             INSERT INTO {posting}
+-            SELECT term,doc,count(*),list(delta ORDER BY p) FROM (
+-                SELECT *,p-lag(p,1,0) OVER(PARTITION BY term,doc ORDER BY p) AS delta FROM _lt_tokens
++            SELECT term,doc,count(*),list(p ORDER BY p) FROM (
++                SELECT * FROM _lt_tokens
+             ) GROUP BY term,doc ORDER BY term,doc;
+             CREATE OR REPLACE TEMP TABLE {output} AS
+                 SELECT slot,doc,count(p) AS len FROM _lt_batch LEFT JOIN _lt_tokens USING(doc) GROUP BY slot,doc;

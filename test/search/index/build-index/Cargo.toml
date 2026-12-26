@@ -1,0 +1,10 @@
+[package]
+name = "build-index"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+anyhow = "1"
+duckdb = "=1.20001.0"
+lake-terms = { path = "../fts5-ducklake/lake-terms" }
+[workspace]
