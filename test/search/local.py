@@ -48,7 +48,7 @@ try:
                 res = "same" if same else f"DIFF {len(g)} {len(want)} {len({x[:3] for x in g} & {x[:3] for x in want})}"
                 if same and not all(x["text"] for x in got["rows"]): res = "no snippet"
             bad += res != "same"
-            print(f"q{k} {len(q.split())}w {res:5} {s['ms']:6} ms start {s.get('start')} req {s.get('requests')} {(s.get('bytes') or 0)/1e6:6.1f} MB wasm {s.get('wasmMB')} rss {rss(w)} fts5 {tf*1000:.0f} {s.get("steps")}", flush=True)
+            print(f"q{k} {len(q.split())}w {res:5} {s['ms']:6} ms start {s.get('start')} req {s.get('requests')} {(s.get('bytes') or 0)/1e6:6.1f} MB wasm {s.get('wasmMB')} rss {rss(w)} fts5 {tf*1000:.0f} rows {s.get("catalogRows")} {s.get("steps")}", flush=True)
 finally:
     w.kill(); fs.kill(); shutil.rmtree(tmp)
 print("bad", bad); sys.exit(bad != 0)
