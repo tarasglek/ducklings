@@ -986,3 +986,5 @@ ducklings/
 ## License
 
 MIT
+
+The DuckLake catalog in a Durable Object, and why we did not adopt it: [docs/durable-objects.md](docs/durable-objects.md).
